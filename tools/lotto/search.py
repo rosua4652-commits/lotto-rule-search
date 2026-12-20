@@ -29,7 +29,24 @@ KEEP = 50
 FEATS = ["누적 빈도", "최근 5회 빈도", "최근 10회 빈도", "최근 20회 빈도", "최근 30회 빈도", "최근 52회 빈도",
          "최근 100회 빈도", "최근 200회 빈도", "안 나온 기간", "안 나온 기간÷평균 간격", "직전 회차 번호", "2회 전 번호",
          "3회 전 번호", "직전 번호와 동반 출현", "2회 전 번호와 동반 출현", "연속 출현률", "같은 끝수 최근 10회", "같은 10단위 최근 10회",
-         "직전 번호 ±1", "최근 10회 보너스", "최근 52회 - 누적 추세", "평균 간격", "직전 회차 끝수 같음", "번호 크기"]
+         "직전 번호 ±1", "최근 10회 보너스", "최근 52회 - 누적 추세", "평균 간격", "직전 회차 끝수 같음", "번호 크기",
+         "같은 추첨기 누적 빈도", "같은 추첨기 최근 20회 빈도"]
+
+def machines(d):
+    """회차별 추첨기 '추정값'(그 회차 전까지 알 수 있는 정보만): 같은 달이면 직전 회차 호기, 달이 바뀌면 1→2→3 다음 호기.
+    실제 호기(lotto/machine.json)는 지난 회차의 빈도를 셀 때만 쓴다. 자료 없으면 전부 0."""
+    fp = os.path.join(ROOT, "lotto", "machine.json")
+    real = {int(k): v for k, v in json.load(open(fp, encoding="utf-8"))["m"].items()} if os.path.exists(fp) else {}
+    guess, last = [], 0
+    for i, r in enumerate(d):
+        if i == 0 or not last:
+            g = 0
+        else:
+            g = last if d[i - 1][1][:7] == r[1][:7] else last % 3 + 1
+        guess.append(g)
+        last = real.get(r[0], g)
+    guess.append(last if not d else (last if dt.date.fromisoformat(d[-1][1]).month == (dt.date.fromisoformat(d[-1][1]) + dt.timedelta(days=7)).month else (last % 3 + 1 if last else 0)))
+    return real, guess
 
 def load():
     return json.load(open(os.path.join(ROOT, "lotto", "data.json"), encoding="utf-8"))["d"]
@@ -51,6 +68,8 @@ def features(d):
     last = np.full(45, -1.0); gsum = np.zeros(45); gcnt = np.zeros(45)
     end = np.arange(1, 46) % 10; dec = (np.arange(1, 46) - 1) // 10
     F = np.zeros((N + 1, K, 45))
+    real, guess = machines(d)
+    mc = {1: [], 2: [], 3: []}  # 호기별 지난 회차 번호
     for i in range(1, N + 1):
         idx = np.array(d[i - 1][2]) - 1
         if i >= 2:
@@ -79,6 +98,13 @@ def features(d):
         vals = (cum[i], win(cum, i, 5), c10, win(cum, i, 20), win(cum, i, 30), win(cum, i, 52), win(cum, i, 100),
                 win(cum, i, 200), gap, gap / mg, h1, h2, h3, co1, co2, (rep + 1) / (app + 7.5), e10, d10, adj,
                 win(cumb, i, 10), win(cum, i, 52) / 52 - cum[i] / i, mg, pend, np.arange(45.0))
+        mk = real.get(d[i - 1][0])
+        if mk: mc[mk].append(idx)
+        g = guess[i]
+        same = mc.get(g, [])
+        sm_all = np.bincount(np.concatenate(same), minlength=45) if same else np.zeros(45)
+        sm_20 = np.bincount(np.concatenate(same[-20:]), minlength=45) if same else np.zeros(45)
+        vals = vals + (sm_all, sm_20)
         for k, v in enumerate(vals):
             F[i, k] = z(np.asarray(v))
     return hit, F
