@@ -1,5 +1,5 @@
 name: search
-# 로또 번호 규칙 무한 탐색. 매시간 병렬 작업 10개가 각각 50분씩 돌고, 끝나면 결과를 lotto/search.json 에 합친다.
+# 로또 번호 규칙 무한 탐색. 매시간 병렬 작업 3개가 각각 45분씩 돌고, 끝나면 결과를 lotto/search.json 에 합친다.
 # 공개 저장소일 때만 돈다(공개 저장소는 GitHub Actions 무료·무제한). 비공개면 아무것도 하지 않는다.
 on:
   schedule:
@@ -14,11 +14,11 @@ jobs:
   shard:
     if: github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 58
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        i: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        i: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,8 +27,8 @@ jobs:
       - run: pip install --quiet numpy
       - name: 데이터 갱신
         run: python3 tools/lotto/update.py || true
-      - name: 탐색 50분
-        run: python3 tools/lotto/search.py shard part-${{ matrix.i }}.json 3000
+      - name: 탐색 45분
+        run: python3 tools/lotto/search.py shard part-${{ matrix.i }}.json 2700
       - uses: actions/upload-artifact@v4
         with:
           name: part-${{ matrix.i }}
