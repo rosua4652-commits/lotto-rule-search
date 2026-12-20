@@ -1,5 +1,6 @@
 name: search
 # 로또 번호 규칙 무한 탐색. 매시간 병렬 작업 3개가 각각 45분씩 돌고, 끝나면 결과를 lotto/search.json 에 합친다.
+# 한 번 끝나면 바로 다음 실행을 스스로 건다(정시 예약은 GitHub 사정으로 자주 밀리거나 빠지므로 예약은 끊겼을 때 다시 잇는 용도).
 # 공개 저장소일 때만 돈다(공개 저장소는 GitHub Actions 무료·무제한). 비공개면 아무것도 하지 않는다.
 on:
   schedule:
@@ -7,6 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: search
   cancel-in-progress: false
@@ -61,3 +63,8 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -q -m "규칙 탐색 누적 $(python3 -c "import json;print(format(json.load(open('lotto/search.json'))['tested'],','))")개"
           for i in 1 2 3; do git pull --rebase -q origin main && git push && break; sleep 5; done
+      - name: 다음 실행 걸기
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run search.yml --repo "$GITHUB_REPOSITORY" --ref main

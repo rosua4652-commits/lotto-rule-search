@@ -225,7 +225,7 @@ def main():
         print(f"shard {a[1]}: {p['tested']:,}개")
     elif a and a[0] == "merge":
         parts = [json.load(open(x, encoding="utf-8")) for x in a[1:] if os.path.exists(x)]
-        merge(parts, runs=len(parts))
+        merge(parts, runs=1)
     else:
         merge([shard(float(os.environ.get("SEARCH_SECONDS", "300")))])
 
