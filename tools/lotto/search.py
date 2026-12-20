@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""로또 규칙 무한 탐색 (GitHub Actions 가 몇 시간마다 이어서 돌린다).
+
+번호마다 지표 24개(여러 구간 빈도, 안 나온 기간, 직전 1~3회 출현, 동반 출현, 끝수·10단위 쏠림 등)를 만들고,
+무작위로 2~6개 지표와 가중치를 고른 '규칙'을 계속 만들어 백테스트한다.
+
+과적합 막는 규칙
+- 규칙을 고르는 데는 101~700회(조정 구간)만 쓴다. 순위표도 조정 구간 점수로만 매긴다.
+- 701회~최신(검증 구간)은 점수를 기록만 하고 고르는 데 쓰지 않는다.
+- 진짜 시험은 앞으로 나올 회차: 판매 마감(토 20:00) 전 마지막 1위 규칙 번호를 lotto/search.json 의 forward 에 고정하고, 추첨 뒤 채점한다.
+- 실행 시간: 환경변수 SEARCH_SECONDS (기본 300초).
+결과: lotto/search.json
+
+사용
+  python3 search.py                       # SEARCH_SECONDS 동안 탐색하고 lotto/search.json 에 합침
+  python3 search.py shard OUT.json SEC    # 코어 수만큼 병렬로 SEC초 탐색, 부분 결과만 저장 (병렬 작업용)
+  python3 search.py merge P1.json P2.json # 부분 결과들을 lotto/search.json 에 합치고 1위·다음 회차·실전 기록 갱신"""
+import json, math, os, sys, time, datetime as dt
+import numpy as np
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+OUTF = os.path.join(ROOT, "lotto", "search.json")
+START, SPLIT = 101, 701
+MU, VAR = 36 / 45, 6 * (6 / 45) * (39 / 45) * (39 / 44)
+TIE = -np.arange(45) * 1e-9
+ODD = (np.arange(1, 46) % 2 == 1)
+KEEP = 50
+
+FEATS = ["누적 빈도", "최근 5회 빈도", "최근 10회 빈도", "최근 20회 빈도", "최근 30회 빈도", "최근 52회 빈도",
+         "최근 100회 빈도", "최근 200회 빈도", "안 나온 기간", "안 나온 기간÷평균 간격", "직전 회차 번호", "2회 전 번호",
+         "3회 전 번호", "직전 번호와 동반 출현", "2회 전 번호와 동반 출현", "연속 출현률", "같은 끝수 최근 10회", "같은 10단위 최근 10회",
+         "직전 번호 ±1", "최근 10회 보너스", "최근 52회 - 누적 추세", "평균 간격", "직전 회차 끝수 같음", "번호 크기"]
+
+def load():
+    return json.load(open(os.path.join(ROOT, "lotto", "data.json"), encoding="utf-8"))["d"]
+
+def z(v):
+    v = v.astype(float); s = v.std()
+    return (v - v.mean()) / s if s > 0 else np.zeros_like(v)
+
+def features(d):
+    """F[i] = i번째 회차(0-based)를 예측할 때 쓰는 지표, 그 이전 회차만 사용. F[N] = 다음 회차용."""
+    N = len(d); K = len(FEATS)
+    hit = np.zeros((N, 45), dtype=np.int8); bon = np.zeros((N, 45), dtype=np.int8)
+    for i, r in enumerate(d):
+        hit[i, np.array(r[2]) - 1] = 1; bon[i, r[3] - 1] = 1
+    cum = np.vstack([np.zeros((1, 45)), np.cumsum(hit, axis=0)])
+    cumb = np.vstack([np.zeros((1, 45)), np.cumsum(bon, axis=0)])
+    win = lambda c, i, w: c[i] - c[max(i - w, 0)]
+    pair = np.zeros((45, 45)); rep = np.zeros(45); app = np.zeros(45)
+    last = np.full(45, -1.0); gsum = np.zeros(45); gcnt = np.zeros(45)
+    end = np.arange(1, 46) % 10; dec = (np.arange(1, 46) - 1) // 10
+    F = np.zeros((N + 1, K, 45))
+    for i in range(1, N + 1):
+        idx = np.array(d[i - 1][2]) - 1
+        if i >= 2:
+            p = np.array(d[i - 2][2]) - 1; app[p] += 1; rep[p] += hit[i - 1, p]
+        for a in idx:
+            if last[a] >= 0:
+                gsum[a] += (i - 1) - last[a]; gcnt[a] += 1
+        last[idx] = i - 1
+        for a in idx:
+            pair[a, idx] += 1
+        pair[idx, idx] -= 1
+        gap = (i - 1) - last
+        mg = np.where(gcnt > 0, gsum / np.maximum(gcnt, 1), 7.5)
+        h1 = hit[i - 1].astype(float); h2 = hit[i - 2].astype(float) if i >= 2 else np.zeros(45)
+        h3 = hit[i - 3].astype(float) if i >= 3 else np.zeros(45)
+        co1 = pair[idx].sum(axis=0); co1[idx] = 0
+        co2 = pair[np.array(d[i - 2][2]) - 1].sum(axis=0) if i >= 2 else np.zeros(45)
+        c10 = win(cum, i, 10)
+        e10 = np.array([c10[end == end[k]].sum() for k in range(45)])
+        d10 = np.array([c10[dec == dec[k]].sum() for k in range(45)])
+        adj = np.zeros(45)
+        for a in idx:
+            if a > 0: adj[a - 1] = 1
+            if a < 44: adj[a + 1] = 1
+        pend = np.isin(end, end[idx]).astype(float)
+        vals = (cum[i], win(cum, i, 5), c10, win(cum, i, 20), win(cum, i, 30), win(cum, i, 52), win(cum, i, 100),
+                win(cum, i, 200), gap, gap / mg, h1, h2, h3, co1, co2, (rep + 1) / (app + 7.5), e10, d10, adj,
+                win(cumb, i, 10), win(cum, i, 52) / 52 - cum[i] / i, mg, pend, np.arange(45.0))
+        for k, v in enumerate(vals):
+            F[i, k] = z(np.asarray(v))
+    return hit, F
+
+def pick6(S, filt):
+    if filt:
+        So = np.where(ODD, S, -np.inf); Se = np.where(~ODD, S, -np.inf)
+        return np.concatenate([np.argpartition(-So, 3, axis=-1)[..., :3], np.argpartition(-Se, 3, axis=-1)[..., :3]], axis=-1)
+    return np.argpartition(-S, 6, axis=-1)[..., :6]
+
+EDGES = np.linspace(0.6, 1.0, 31)
+
+def prep():
+    d = load(); nos = np.array([r[0] for r in d])
+    hit, F = features(d)
+    ti = np.where(nos >= START)[0]
+    return d, nos, F, F[ti], hit[ti].astype(bool), nos[ti] < SPLIT
+
+def search(seconds, seed, data=None):
+    """seconds 동안 무작위 규칙을 시험. 반환: 부분 결과(dict)."""
+    d, nos, F, X, Y, tr = data or prep()
+    K = len(FEATS); rng = np.random.default_rng(seed)
+    board, tb, best, n, t0 = [], np.zeros(30, dtype=np.int64), None, 0, time.time()
+    while time.time() - t0 < seconds:
+        B = 256
+        W = np.zeros((B, K))
+        for b in range(B):
+            k = rng.integers(2, 7); idx = rng.choice(K, k, replace=False)
+            W[b, idx] = np.round(rng.uniform(-2, 2, k), 1)
+        filt = rng.integers(0, 2, B)
+        S = np.einsum("bk,tkn->btn", W, X) + TIE
+        for f in (0, 1):
+            sel = np.where(filt == f)[0]
+            if not len(sel): continue
+            P = pick6(S[sel], f)
+            m = np.take_along_axis(np.broadcast_to(Y, (len(sel),) + Y.shape), P, axis=2).sum(axis=2)
+            mtr = m[:, tr].mean(axis=1); mte = m[:, ~tr].mean(axis=1)
+            tb += np.histogram(np.clip(mte, 0.6, 0.999), bins=EDGES)[0]
+            cut = board[-1]["train"] if len(board) >= KEEP else -1
+            for j in np.where(mtr > cut)[0].tolist() + [int(np.argmax(mte))]:
+                b = sel[j]
+                rec = dict(w={FEATS[k]: float(W[b, k]) for k in np.nonzero(W[b])[0]}, f=int(f), train=float(mtr[j]), test=float(mte[j]))
+                if len(board) < KEEP or rec["train"] > board[-1]["train"]:
+                    if rec not in board:
+                        board.append(rec); board.sort(key=lambda r: -r["train"]); del board[KEEP:]
+                if best is None or rec["test"] > best["test"]:
+                    best = rec
+        n += B
+    return dict(feats=FEATS, tested=n, board=board, tb=tb.tolist(), best_test_seen=best)
+
+def _worker(args):
+    return search(*args)
+
+def shard(seconds, procs=None):
+    import multiprocessing as mp
+    procs = procs or os.cpu_count() or 1
+    seed = int(time.time() * 1000) % 2**31
+    if procs == 1:
+        parts = [search(seconds, seed)]
+    else:
+        with mp.get_context("fork").Pool(procs) as pool:
+            parts = pool.map(_worker, [(seconds, seed + 7919 * i) for i in range(procs)])
+    return combine(parts)
+
+def combine(parts):
+    out = dict(feats=FEATS, tested=0, board=[], tb=[0] * 30, best_test_seen=None)
+    for p in parts:
+        if p.get("feats") != FEATS: continue
+        out["tested"] += p["tested"]
+        out["tb"] = [a + b for a, b in zip(out["tb"], p["tb"])]
+        for r in p["board"]:
+            if r not in out["board"]: out["board"].append(r)
+        b = p["best_test_seen"]
+        if b and (out["best_test_seen"] is None or b["test"] > out["best_test_seen"]["test"]):
+            out["best_test_seen"] = b
+    out["board"].sort(key=lambda r: -r["train"]); del out["board"][KEEP:]
+    return out
+
+def merge(parts, runs=1):
+    d, nos, F, X, Y, tr = prep()
+    st = json.load(open(OUTF, encoding="utf-8")) if os.path.exists(OUTF) else {}
+    if st.get("feats") != FEATS:  # 지표가 바뀌면 순위표는 새로 시작(실전 기록은 유지)
+        st = dict(feats=FEATS, tested=0, runs=0, started=dt.date.today().isoformat(), board=[], hist=[],
+                  best_test_seen=None, forward=st.get("forward", []), tb=[0] * 30)
+    c = combine([dict(st, tested=0)] + parts)
+    st["tested"] += sum(p["tested"] for p in parts if p.get("feats") == FEATS)
+    st["runs"] += runs; st["board"] = c["board"]; st["tb"] = c["tb"]; st["best_test_seen"] = c["best_test_seen"]
+    board = st["board"]; champ = board[0]
+    kst = dt.timezone(dt.timedelta(hours=9))
+    st["hist"].append(dict(t=dt.datetime.now(kst).strftime("%Y-%m-%d %H:%M"), tested=st["tested"], train=champ["train"], test=champ["test"]))
+    st["hist"] = st["hist"][-500:]
+    st.update(start=START, split=SPLIT, end=int(nos[-1]), n_train=int(tr.sum()), n_test=int((~tr).sum()), random=MU,
+              top_test_mean=float(np.mean([r["test"] for r in board])))
+    # 다음 회차 번호 (1위 규칙, 전체 데이터)
+    w = np.array([champ["w"].get(f, 0.0) for f in FEATS])
+    nxt = sorted(int(i) + 1 for i in pick6(w @ F[len(d)] + TIE, champ["f"]))
+    st["next"] = dict(no=int(nos[-1]) + 1, nums=nxt, rule=champ)
+    # 실전 기록: 판매 마감(추첨일 토 20:00 KST) 전까지만 최신 1위 번호로 바꾸고 그 뒤로는 고정, 추첨 뒤 채점
+    fw = st["forward"]; res = {r[0]: set(r[2]) for r in d}
+    for e in fw:
+        if e.get("hits") is None and e["no"] in res:
+            e["hits"] = len(res[e["no"]] & set(e["nums"]))
+    close = dt.datetime.combine(dt.date.fromisoformat(d[-1][1]) + dt.timedelta(days=7), dt.time(20, 0), kst)
+    entry = dict(no=int(nos[-1]) + 1, nums=nxt, saved=st["hist"][-1]["t"], train=champ["train"], test=champ["test"], hits=None)
+    cur = [e for e in fw if e["no"] == entry["no"]]
+    if not cur:
+        fw.append(entry)
+    elif dt.datetime.now(kst) < close:
+        cur[0].update(entry)
+    json.dump(st, open(OUTF, "w", encoding="utf-8"), ensure_ascii=False)
+    print(f"이번 {sum(p['tested'] for p in parts):,}개, 누적 {st['tested']:,}개 | 1위(조정 {champ['train']:.3f}) 검증 {champ['test']:.3f} | 상위 {KEEP}개 검증 평균 {st['top_test_mean']:.3f} | 다음 {nxt}")
+
+def main():
+    a = sys.argv[1:]
+    if a and a[0] == "shard":
+        p = shard(float(a[2]))
+        json.dump(p, open(a[1], "w", encoding="utf-8"), ensure_ascii=False)
+        print(f"shard {a[1]}: {p['tested']:,}개")
+    elif a and a[0] == "merge":
+        parts = [json.load(open(x, encoding="utf-8")) for x in a[1:] if os.path.exists(x)]
+        merge(parts, runs=len(parts))
+    else:
+        merge([shard(float(os.environ.get("SEARCH_SECONDS", "300")))])
+
+if __name__ == "__main__":
+    main()

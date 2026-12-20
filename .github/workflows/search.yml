@@ -1,0 +1,63 @@
+name: search
+# 로또 번호 규칙 무한 탐색. 매시간 병렬 작업 10개가 각각 50분씩 돌고, 끝나면 결과를 lotto/search.json 에 합친다.
+# 공개 저장소일 때만 돈다(공개 저장소는 GitHub Actions 무료·무제한). 비공개면 아무것도 하지 않는다.
+on:
+  schedule:
+    - cron: "5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: search
+  cancel-in-progress: false
+jobs:
+  shard:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      matrix:
+        i: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet numpy
+      - name: 데이터 갱신
+        run: python3 tools/lotto/update.py || true
+      - name: 탐색 50분
+        run: python3 tools/lotto/search.py shard part-${{ matrix.i }}.json 3000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.i }}
+          path: part-${{ matrix.i }}.json
+          retention-days: 1
+  merge:
+    needs: shard
+    if: always() && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet numpy
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+          merge-multiple: true
+      - name: 합치기
+        run: |
+          python3 tools/lotto/update.py || true
+          python3 tools/lotto/search.py merge parts/*.json
+      - name: 커밋
+        run: |
+          git config user.name "lotto-search-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lotto/search.json lotto/data.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "규칙 탐색 누적 $(python3 -c "import json;print(format(json.load(open('lotto/search.json'))['tested'],','))")개"
+          for i in 1 2 3; do git pull --rebase -q origin main && git push && break; sleep 5; done
