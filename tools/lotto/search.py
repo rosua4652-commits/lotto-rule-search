@@ -16,6 +16,8 @@
   python3 search.py shard OUT.json SEC    # 코어 수만큼 병렬로 SEC초 탐색, 부분 결과만 저장 (병렬 작업용)
   python3 search.py merge P1.json P2.json # 부분 결과들을 lotto/search.json 에 합치고 1위·다음 회차·실전 기록 갱신"""
 import json, math, os, sys, time, datetime as dt
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")  # 프로세스마다 1스레드가 가장 빠름
 import numpy as np
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -23,6 +25,7 @@ OUTF = os.path.join(ROOT, "lotto", "search.json")
 START, SPLIT = 101, 701
 MU, VAR = 36 / 45, 6 * (6 / 45) * (39 / 45) * (39 / 44)
 TIE = -np.arange(45) * 1e-9
+TIE32 = (-np.arange(45) * 1e-5).astype(np.float32)
 ODD = (np.arange(1, 46) % 2 == 1)
 KEEP = 50
 
@@ -123,32 +126,67 @@ def prep():
     ti = np.where(nos >= START)[0]
     return d, nos, F, F[ti], hit[ti].astype(bool), nos[ti] < SPLIT
 
-def search(seconds, seed, data=None):
-    """seconds 동안 무작위 규칙을 시험. 반환: 부분 결과(dict)."""
+ODD_I = np.where(ODD)[0]; EVEN_I = np.where(~ODD)[0]
+
+def hits_batch(W, Xr, Y, T, f):
+    """규칙 묶음 W(B,K)의 회차별 맞힌 개수 (B,T). float32 행렬곱 + 분할로 빠르게."""
+    S = (Xr @ W.T).reshape(T, 45, -1).transpose(2, 0, 1) + TIE32
+    if f:
+        so = S[..., ODD_I]; se = S[..., EVEN_I]
+        mo = so >= np.partition(so, 20, axis=-1)[..., 20:21]
+        me = se >= np.partition(se, 19, axis=-1)[..., 19:20]
+        return (mo & Y[:, ODD_I]).sum(-1) + (me & Y[:, EVEN_I]).sum(-1)
+    return ((S >= np.partition(S, 39, axis=-1)[..., 39:40]) & Y).sum(-1)
+
+def exact(w, f, X, Y, tr):
+    """한 규칙을 float64로 정확히 다시 채점(순위표에 올라가는 규칙만)."""
+    S = np.tensordot(w, X, axes=([0], [1])) + TIE
+    m = np.take_along_axis(Y, pick6(S, f), axis=1).sum(axis=1)
+    return float(m[tr].mean()), float(m[~tr].mean())
+
+def mutate(rng, base, K):
+    """순위표 규칙을 조금 바꾼 새 규칙(가중치 흔들기, 지표 추가·빼기)."""
+    w = base.copy(); nz = np.nonzero(w)[0]
+    w[nz] = np.round(w[nz] + rng.normal(0, 0.4, len(nz)), 1)
+    r = rng.random()
+    if r < 0.3 and len(nz) < 8:
+        z = np.setdiff1d(np.arange(K), nz); w[rng.choice(z)] = np.round(rng.uniform(-2, 2), 1)
+    elif r < 0.5 and len(nz) > 2:
+        w[rng.choice(nz)] = 0
+    if not np.any(w): w[rng.integers(K)] = 1.0
+    return w
+
+def search(seconds, seed, data=None, seeds=None):
+    """seconds 동안 규칙을 시험. 절반은 무작위 새 규칙, 절반은 순위표 상위 규칙을 조금씩 바꾼 규칙(진화 탐색).
+    순위는 조정 구간 점수로만 매긴다. 반환: 부분 결과(dict)."""
     d, nos, F, X, Y, tr = data or prep()
-    K = len(FEATS); rng = np.random.default_rng(seed)
-    board, tb, best, n, t0 = [], np.zeros(30, dtype=np.int64), None, 0, time.time()
+    K = len(FEATS); rng = np.random.default_rng(seed); T = X.shape[0]
+    Xr = np.ascontiguousarray(X.transpose(0, 2, 1)).reshape(-1, K).astype(np.float32)
+    board = [dict(r) for r in (seeds or [])][:KEEP]
+    tb, best, n, t0 = np.zeros(30, dtype=np.int64), None, 0, time.time()
     while time.time() - t0 < seconds:
         B = 256
-        W = np.zeros((B, K))
+        W = np.zeros((B, K), dtype=np.float32); filt = rng.integers(0, 2, B)
         for b in range(B):
-            k = rng.integers(2, 7); idx = rng.choice(K, k, replace=False)
-            W[b, idx] = np.round(rng.uniform(-2, 2, k), 1)
-        filt = rng.integers(0, 2, B)
-        S = np.einsum("bk,tkn->btn", W, X) + TIE
+            if board and b % 2:
+                src = board[rng.integers(len(board))]
+                W[b] = mutate(rng, np.array([src["w"].get(f, 0.0) for f in FEATS]), K); filt[b] = src["f"] if rng.random() < 0.8 else 1 - src["f"]
+            else:
+                k = rng.integers(2, 7); idx = rng.choice(K, k, replace=False)
+                W[b, idx] = np.round(rng.uniform(-2, 2, k), 1)
         for f in (0, 1):
             sel = np.where(filt == f)[0]
             if not len(sel): continue
-            P = pick6(S[sel], f)
-            m = np.take_along_axis(np.broadcast_to(Y, (len(sel),) + Y.shape), P, axis=2).sum(axis=2)
+            m = hits_batch(W[sel], Xr, Y, T, f)
             mtr = m[:, tr].mean(axis=1); mte = m[:, ~tr].mean(axis=1)
             tb += np.histogram(np.clip(mte, 0.6, 0.999), bins=EDGES)[0]
             cut = board[-1]["train"] if len(board) >= KEEP else -1
-            for j in np.where(mtr > cut)[0].tolist() + [int(np.argmax(mte))]:
-                b = sel[j]
-                rec = dict(w={FEATS[k]: float(W[b, k]) for k in np.nonzero(W[b])[0]}, f=int(f), train=float(mtr[j]), test=float(mte[j]))
+            for j in set(np.where(mtr > cut - 0.002)[0].tolist() + [int(np.argmax(mte))]):
+                b = sel[j]; w64 = W[b].astype(float)
+                a_tr, a_te = exact(w64, f, X, Y, tr)
+                rec = dict(w={FEATS[k]: float(round(w64[k], 1)) for k in np.nonzero(w64)[0]}, f=int(f), train=a_tr, test=a_te)
                 if len(board) < KEEP or rec["train"] > board[-1]["train"]:
-                    if rec not in board:
+                    if all(r["w"] != rec["w"] or r["f"] != rec["f"] for r in board):
                         board.append(rec); board.sort(key=lambda r: -r["train"]); del board[KEEP:]
                 if best is None or rec["test"] > best["test"]:
                     best = rec
@@ -162,11 +200,13 @@ def shard(seconds, procs=None):
     import multiprocessing as mp
     procs = procs or os.cpu_count() or 1
     seed = int(time.time() * 1000) % 2**31
+    st = json.load(open(OUTF, encoding="utf-8")) if os.path.exists(OUTF) else {}
+    seeds = st.get("board", []) if st.get("feats") == FEATS else []
     if procs == 1:
-        parts = [search(seconds, seed)]
+        parts = [search(seconds, seed, None, seeds)]
     else:
         with mp.get_context("fork").Pool(procs) as pool:
-            parts = pool.map(_worker, [(seconds, seed + 7919 * i) for i in range(procs)])
+            parts = pool.map(_worker, [(seconds, seed + 7919 * i, None, seeds) for i in range(procs)])
     return combine(parts)
 
 def combine(parts):
