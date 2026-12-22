@@ -33,7 +33,55 @@ FEATS = ["누적 빈도", "최근 5회 빈도", "최근 10회 빈도", "최근 2
          "최근 100회 빈도", "최근 200회 빈도", "안 나온 기간", "안 나온 기간÷평균 간격", "직전 회차 번호", "2회 전 번호",
          "3회 전 번호", "직전 번호와 동반 출현", "2회 전 번호와 동반 출현", "연속 출현률", "같은 끝수 최근 10회", "같은 10단위 최근 10회",
          "직전 번호 ±1", "최근 10회 보너스", "최근 52회 - 누적 추세", "평균 간격", "직전 회차 끝수 같음", "번호 크기",
-         "같은 추첨기 누적 빈도", "같은 추첨기 최근 20회 빈도"]
+         "같은 추첨기 누적 빈도", "같은 추첨기 최근 20회 빈도",
+         # 12/22 추가: 따로 시험했던 기준들
+         "인기 추정(4등 당첨자 수)", "용지에서 직전 번호 대각선", "용지에서 직전 번호 옆·위·아래", "거울수(46-직전 번호)",
+         "직전 번호 ±2", "직전 번호 ±3", "직전 번호 ±5", "직전 번호와 숫자합 같음", "번호별 주기",
+         "최근 100회 보너스", "1년 전(52회 전) 번호", "같은 달 과거 빈도"]
+
+def grid_nb(idx, moves):
+    """용지(한 줄 7칸)에서 idx(0-based 번호)의 이웃 칸 표시."""
+    out = np.zeros(45)
+    for a in idx:
+        r, c = divmod(int(a), 7)
+        for dr, dc in moves:
+            rr, cc = r + dr, c + dc
+            if 0 <= cc < 7 and rr >= 0 and rr * 7 + cc < 45: out[rr * 7 + cc] += 1
+    return out
+
+def shift(idx, k):
+    out = np.zeros(45)
+    for a in idx:
+        for b in (a - k, a + k):
+            if 0 <= b < 45: out[b] += 1
+    return out
+
+def popularity_series(d):
+    """회차별 번호 인기 추정: 그 회차 전까지의 4등 당첨자 수·판매액으로 능형 회귀(10회차마다 다시 계산)."""
+    import math
+    C6 = math.comb(45, 6); P4 = math.comb(6, 4) * math.comb(39, 2) / C6
+    N = len(d); X, y = [], []; out = np.zeros((N + 1, 45)); b = np.zeros(45)
+    for i in range(N + 1):
+        if i % 10 == 0 and len(X) > 60:
+            A = np.hstack([np.ones((len(X), 1)), np.array(X)]); I = np.eye(46); I[0, 0] = 0
+            b = np.linalg.solve(A.T @ A + 5.0 * I, A.T @ np.array(y))[1:]
+        out[i] = b - b.mean()
+        if i < N:
+            r = d[i]
+            if r[0] >= 100 and r[4][3][1] and r[5]:
+                x = np.zeros(45); x[np.array(r[2]) - 1] = 1; X.append(x)
+                y.append(math.log(r[4][3][1] / (r[5] / 1000 * P4)))
+    return out
+
+def period_score(hit, i):
+    """번호마다 과거에서 자기상관이 가장 큰 간격(2~20)을 찾아, 그 간격 전 회차에 나왔는지."""
+    if i < 40: return np.zeros(45)
+    x = hit[:i].astype(float); x -= x.mean(axis=0)
+    best = np.full(45, -1e9); lag = np.full(45, 2)
+    for L in range(2, 21):
+        c = (x[L:] * x[:-L]).sum(axis=0)
+        m = c > best; best[m] = c[m]; lag[m] = L
+    return hit[i - lag, np.arange(45)].astype(float)
 
 def machines(d):
     """회차별 추첨기 '추정값'(그 회차 전까지 알 수 있는 정보만): 같은 달이면 직전 회차 호기, 달이 바뀌면 1→2→3 다음 호기.
@@ -72,6 +120,10 @@ def features(d):
     end = np.arange(1, 46) % 10; dec = (np.arange(1, 46) - 1) // 10
     F = np.zeros((N + 1, K, 45))
     real, guess = machines(d)
+    popu = popularity_series(d)
+    months = [int(r[1][5:7]) for r in d]
+    nxt_month = (dt.date.fromisoformat(d[-1][1]) + dt.timedelta(days=7)).month if d else 1
+    mon_cnt = {m: np.zeros(45) for m in range(1, 13)}
     mc = {1: [], 2: [], 3: []}  # 호기별 지난 회차 번호
     for i in range(1, N + 1):
         idx = np.array(d[i - 1][2]) - 1
@@ -108,6 +160,12 @@ def features(d):
         sm_all = np.bincount(np.concatenate(same), minlength=45) if same else np.zeros(45)
         sm_20 = np.bincount(np.concatenate(same[-20:]), minlength=45) if same else np.zeros(45)
         vals = vals + (sm_all, sm_20)
+        mon_cnt[months[i - 1]][idx] += 1
+        tm = months[i] if i < N else nxt_month
+        dr = np.isin(np.arange(45) % 9, idx % 9).astype(float)
+        vals = vals + (popu[i], grid_nb(idx, ((1, 1), (1, -1), (-1, 1), (-1, -1))), grid_nb(idx, ((0, 1), (0, -1), (1, 0), (-1, 0))),
+                       np.isin(np.arange(45), 44 - idx).astype(float), shift(idx, 2), shift(idx, 3), shift(idx, 5), dr,
+                       period_score(hit, i), win(cumb, i, 100), hit[i - 52].astype(float) if i >= 52 else np.zeros(45), mon_cnt[tm].copy())
         for k, v in enumerate(vals):
             F[i, k] = z(np.asarray(v))
     return hit, F
@@ -227,7 +285,7 @@ def merge(parts, runs=1):
     d, nos, F, X, Y, tr = prep()
     st = json.load(open(OUTF, encoding="utf-8")) if os.path.exists(OUTF) else {}
     if st.get("feats") != FEATS:  # 지표가 바뀌면 순위표는 새로 시작(실전 기록은 유지)
-        st = dict(feats=FEATS, tested=0, runs=0, started=dt.date.today().isoformat(), board=[], hist=[],
+        st = dict(feats=FEATS, tested=st.get("tested", 0), runs=st.get("runs", 0), started=dt.date.today().isoformat(), board=[], hist=st.get("hist", []),
                   best_test_seen=None, forward=st.get("forward", []), tb=[0] * 30)
     c = combine([dict(st, tested=0)] + parts)
     st["tested"] += sum(p["tested"] for p in parts if p.get("feats") == FEATS)
